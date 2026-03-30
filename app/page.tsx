@@ -229,8 +229,13 @@ export default function Home() {
     })
       .then((r) => r.json())
       .then(async (data) => {
-        if (data?.tx?.data && data?.spender) {
-          // Double-check on-chain allowance before requiring approval
+        if (!data?.tx?.data || !data?.spender) {
+          setNeedsApproval(false);
+          setApprovalTx(null);
+          return;
+        }
+        // Double-check on-chain allowance before requiring approval
+        try {
           const allowance = await publicClient.readContract({
             address: tokenToApprove as `0x${string}`,
             abi: [
@@ -255,13 +260,15 @@ export default function Home() {
             setNeedsApproval(true);
             setApprovalTx(data.tx);
           }
-        } else {
-          setNeedsApproval(false);
-          setApprovalTx(null);
+        } catch {
+          // On-chain check failed (e.g. RPC gas limit) — fall back to showing approve
+          setNeedsApproval(true);
+          setApprovalTx(data.tx);
         }
       })
       .catch(() => {
-        setNeedsApproval(null);
+        // API call failed — assume no approval needed, let execution handle it
+        setNeedsApproval(false);
         setApprovalTx(null);
       });
   }, [address, amountInRaw, isUsdcMode, hasAmount, publicClient]);
@@ -382,6 +389,8 @@ export default function Home() {
     !insufficientBalance &&
     needsApproval === true;
 
+  const approvalLoading = hasAmount && needsApproval === null && status !== "loading";
+
   const buttonLabel = !ready
     ? "Connect Wallet"
     : wrongChain
@@ -390,9 +399,11 @@ export default function Home() {
         ? needsApproval
           ? "Approving..."
           : "Executing Leverage..."
-        : needsApproval
-          ? `Approve ${activeSymbol}`
-          : "Execute Leverage";
+        : approvalLoading
+          ? "Checking approval..."
+          : needsApproval
+            ? `Approve ${activeSymbol}`
+            : "Execute Leverage";
 
   return (
     <main className="min-h-screen flex items-start justify-center pt-20 px-4">
