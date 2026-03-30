@@ -5,7 +5,8 @@ import {
   useAccount,
   useConnect,
   useDisconnect,
-  useSendTransaction,
+  useSendCalls,
+  useCallsStatus,
   useSwitchChain,
   usePublicClient,
 } from "wagmi";
@@ -24,9 +25,12 @@ import {
   buildUsdcFlashloanBundle,
 } from "@/lib/constants";
 
+type ApprovalTx = { to: string; from: string; data: string };
+
 type BundleResponse = {
   tx: { data: string; to: string; from: string; value: string };
   gas: string;
+  approvals?: ApprovalTx[];
 };
 
 type TokenMeta = {
@@ -43,8 +47,13 @@ export default function Home() {
   const { connectors, connect } = useConnect();
   const { disconnect } = useDisconnect();
   const { switchChain } = useSwitchChain();
-  const { sendTransactionAsync } = useSendTransaction();
+  const { sendCallsAsync } = useSendCalls();
   const publicClient = usePublicClient({ chainId: CHAIN_ID });
+  const [callsBatchId, setCallsBatchId] = useState<string | undefined>();
+  const callsStatus = useCallsStatus({
+    id: callsBatchId as string,
+    query: { enabled: !!callsBatchId, refetchInterval: 2000 },
+  });
 
   const [mounted, setMounted] = useState(false);
   const [inputToken, setInputToken] = useState<string>(AHYPER);
@@ -55,12 +64,6 @@ export default function Home() {
   >("idle");
   const [statusMsg, setStatusMsg] = useState("");
   const [txHash, setTxHash] = useState("");
-  const [needsApproval, setNeedsApproval] = useState<boolean | null>(null);
-  const [approvalTx, setApprovalTx] = useState<{
-    to: string;
-    data: string;
-    value: string;
-  } | null>(null);
   const [aHyperPrice, setAHyperPrice] = useState<number | null>(null);
   const [tokenMetas, setTokenMetas] = useState<Record<string, TokenMeta>>({});
   const [dropdownOpen, setDropdownOpen] = useState(false);
@@ -68,6 +71,17 @@ export default function Home() {
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => setMounted(true), []);
+
+  // Extract tx hash from batch status (last receipt = main leverage tx)
+  useEffect(() => {
+    const receipts = callsStatus.data?.receipts;
+    if (receipts?.length) {
+      const lastReceipt = receipts[receipts.length - 1];
+      if (lastReceipt?.transactionHash) {
+        setTxHash(lastReceipt.transactionHash);
+      }
+    }
+  }, [callsStatus.data]);
 
   const isUsdcMode = inputToken === USDC;
   const activeTokenMeta = tokenMetas[inputToken];
@@ -96,7 +110,6 @@ export default function Home() {
       const result: Record<string, bigint> = {};
       for (const item of data) {
         if (!item.token) continue;
-        // API returns lowercased addresses; match against our constants
         const match = TOKEN_ADDRESSES.find(
           (a) => a.toLowerCase() === item.token.toLowerCase(),
         );
@@ -187,12 +200,8 @@ export default function Home() {
       return { amountInRaw: 0n, flashloanAmountRaw: 0n, healthFactor: 0 };
     }
     const amountIn = parseUnits(amount, TOKEN_DECIMALS);
-    // flashloanAmount = (leverage - 1) * amountIn
-    // This assumes aHYPER ≈ USDC in value (minted from USDC via vault)
     const flashloan =
       (amountIn * BigInt(Math.round((leverage - 1) * 1000))) / 1000n;
-    // Health factor = totalCollateral * LLTV / debt
-    // totalCollateral ≈ amountIn + flashloan (post-swap), debt = flashloan
     const totalCollateral = Number(amountIn + flashloan);
     const hf =
       flashloan > 0n ? (totalCollateral * LLTV) / Number(flashloan) : Infinity;
@@ -206,98 +215,6 @@ export default function Home() {
   const hasAmount = amount && Number(amount) > 0;
   const insufficientBalance = hasAmount && amountInRaw > activeBalanceRaw;
 
-  // Check approval status when amount/token changes
-  useEffect(() => {
-    if (!address || !hasAmount || amountInRaw === 0n || !publicClient) {
-      setNeedsApproval(null);
-      setApprovalTx(null);
-      return;
-    }
-    const apiKey =
-      process.env.NEXT_PUBLIC_ENSO_API_KEY ||
-      "1e02632d-6feb-4a75-a157-documentation";
-    const tokenToApprove = isUsdcMode ? USDC : AHYPER;
-    const params = new URLSearchParams({
-      chainId: CHAIN_ID.toString(),
-      fromAddress: address,
-      routingStrategy: "ensowallet-v2",
-      tokenAddress: tokenToApprove,
-      amount: amountInRaw.toString(),
-    });
-    fetch(`${ENSO_API}/api/v1/wallet/approve?${params}`, {
-      headers: { Authorization: `Bearer ${apiKey}` },
-    })
-      .then((r) => r.json())
-      .then(async (data) => {
-        if (!data?.tx?.data || !data?.spender) {
-          setNeedsApproval(false);
-          setApprovalTx(null);
-          return;
-        }
-        // Double-check on-chain allowance before requiring approval
-        try {
-          const allowance = await publicClient.readContract({
-            address: tokenToApprove as `0x${string}`,
-            abi: [
-              {
-                name: "allowance",
-                type: "function",
-                stateMutability: "view",
-                inputs: [
-                  { name: "owner", type: "address" },
-                  { name: "spender", type: "address" },
-                ],
-                outputs: [{ type: "uint256" }],
-              },
-            ],
-            functionName: "allowance",
-            args: [address, data.spender as `0x${string}`],
-          });
-          if ((allowance as bigint) >= amountInRaw) {
-            setNeedsApproval(false);
-            setApprovalTx(null);
-          } else {
-            setNeedsApproval(true);
-            setApprovalTx(data.tx);
-          }
-        } catch {
-          // On-chain check failed (e.g. RPC gas limit) — fall back to showing approve
-          setNeedsApproval(true);
-          setApprovalTx(data.tx);
-        }
-      })
-      .catch(() => {
-        // API call failed — assume no approval needed, let execution handle it
-        setNeedsApproval(false);
-        setApprovalTx(null);
-      });
-  }, [address, amountInRaw, isUsdcMode, hasAmount, publicClient]);
-
-  const handleApprove = async () => {
-    if (!approvalTx) return;
-    setStatus("loading");
-    setStatusMsg("Approve token spend in wallet...");
-    setTxHash("");
-    try {
-      const hash = await sendTransactionAsync({
-        to: approvalTx.to as `0x${string}`,
-        data: approvalTx.data as `0x${string}`,
-        value: BigInt(approvalTx.value || "0"),
-      });
-      setStatusMsg("Waiting for approval confirmation...");
-      if (publicClient) {
-        await publicClient.waitForTransactionReceipt({ hash });
-      }
-      setNeedsApproval(false);
-      setApprovalTx(null);
-      setStatus("idle");
-      setStatusMsg("");
-    } catch (e: any) {
-      setStatus("error");
-      setStatusMsg(e?.shortMessage || e?.message || "Unknown error");
-    }
-  };
-
   const handleExecute = async () => {
     if (!address) return;
     setStatus("loading");
@@ -307,6 +224,7 @@ export default function Home() {
       process.env.NEXT_PUBLIC_ENSO_API_KEY ||
       "1e02632d-6feb-4a75-a157-documentation";
     try {
+      // 1. Build the bundle
       const bundle = isUsdcMode
         ? buildUsdcFlashloanBundle(address, amountInRaw, flashloanAmountRaw)
         : buildFlashloanBundle(address, amountInRaw, flashloanAmountRaw);
@@ -334,22 +252,130 @@ export default function Home() {
       }
 
       const data: BundleResponse = await res.json();
-      setStatusMsg("Confirm leverage transaction in wallet...");
 
-      const hash = await sendTransactionAsync({
+      // 2. Check token approval
+      setStatusMsg("Checking approvals...");
+      const tokenToApprove = isUsdcMode ? USDC : AHYPER;
+      const approveParams = new URLSearchParams({
+        chainId: CHAIN_ID.toString(),
+        fromAddress: address,
+        routingStrategy: "ensowallet-v2",
+        tokenAddress: tokenToApprove,
+        amount: amountInRaw.toString(),
+      });
+
+      let tokenApprovalTx: { to: string; data: string } | null = null;
+      try {
+        const approveRes = await fetch(
+          `${ENSO_API}/api/v1/wallet/approve?${approveParams}`,
+          { headers: { Authorization: `Bearer ${apiKey}` } },
+        );
+        const approveData = await approveRes.json();
+        if (approveData?.tx?.data && approveData?.spender && publicClient) {
+          // Check on-chain allowance
+          try {
+            const allowance = await publicClient.readContract({
+              address: tokenToApprove as `0x${string}`,
+              abi: [
+                {
+                  name: "allowance",
+                  type: "function",
+                  stateMutability: "view",
+                  inputs: [
+                    { name: "owner", type: "address" },
+                    { name: "spender", type: "address" },
+                  ],
+                  outputs: [{ type: "uint256" }],
+                },
+              ],
+              functionName: "allowance",
+              args: [address, approveData.spender as `0x${string}`],
+            });
+            if ((allowance as bigint) < amountInRaw) {
+              tokenApprovalTx = approveData.tx;
+            }
+          } catch {
+            // RPC failed — include approval to be safe
+            tokenApprovalTx = approveData.tx;
+          }
+        }
+      } catch {}
+
+      // 3. Collect all calls: setAuthorization(s) + token approval + main tx
+      const calls: { to: `0x${string}`; data: `0x${string}`; value: bigint }[] = [];
+
+      // setAuthorization calls from bundle response — skip if already authorized
+      if (data.approvals?.length && publicClient) {
+        for (const approval of data.approvals) {
+          // Decode authorized address from setAuthorization(address,bool) calldata
+          const authorizedAddr = ("0x" + approval.data.slice(34, 74)) as `0x${string}`;
+          let alreadyAuthorized = false;
+          try {
+            alreadyAuthorized = (await publicClient.readContract({
+              address: approval.to as `0x${string}`,
+              abi: [
+                {
+                  name: "isAuthorized",
+                  type: "function",
+                  stateMutability: "view",
+                  inputs: [
+                    { name: "authorizer", type: "address" },
+                    { name: "authorized", type: "address" },
+                  ],
+                  outputs: [{ type: "bool" }],
+                },
+              ],
+              functionName: "isAuthorized",
+              args: [address, authorizedAddr],
+            })) as boolean;
+          } catch {}
+          if (!alreadyAuthorized) {
+            calls.push({
+              to: approval.to as `0x${string}`,
+              data: approval.data as `0x${string}`,
+              value: 0n,
+            });
+          }
+        }
+      }
+
+      // Token approval (ERC-20 allowance)
+      if (tokenApprovalTx) {
+        calls.push({
+          to: tokenApprovalTx.to as `0x${string}`,
+          data: tokenApprovalTx.data as `0x${string}`,
+          value: 0n,
+        });
+      }
+
+      // Main leverage tx
+      calls.push({
         to: data.tx.to as `0x${string}`,
         data: data.tx.data as `0x${string}`,
         value: BigInt(data.tx.value || "0"),
-        gas: data.gas ? BigInt(data.gas) : undefined,
       });
 
-      if (publicClient) {
-        await publicClient.waitForTransactionReceipt({ hash });
-      }
+      // 4. Send all calls via EIP-5792 (with fallback for wallets that don't support it)
+      const totalTxs = calls.length;
+      setStatusMsg(
+        totalTxs > 1
+          ? `Confirm ${totalTxs} transactions in wallet...`
+          : "Confirm transaction in wallet...",
+      );
 
-      setTxHash(hash);
+      const result = await sendCallsAsync({
+        calls,
+        chainId: CHAIN_ID,
+        experimental_fallback: true,
+      });
+
+      setCallsBatchId(result.id);
       setStatus("success");
-      setStatusMsg("Transaction sent!");
+      setStatusMsg(
+        totalTxs > 1
+          ? `${totalTxs} transactions sent!`
+          : "Transaction sent!",
+      );
       fetchBalances();
     } catch (e: any) {
       setStatus("error");
@@ -378,32 +404,15 @@ export default function Home() {
     hasAmount &&
     status !== "loading" &&
     healthFactor > 1 &&
-    !insufficientBalance &&
-    needsApproval === false;
-
-  const canApprove =
-    ready &&
-    !wrongChain &&
-    hasAmount &&
-    status !== "loading" &&
-    !insufficientBalance &&
-    needsApproval === true;
-
-  const approvalLoading = hasAmount && needsApproval === null && status !== "loading";
+    !insufficientBalance;
 
   const buttonLabel = !ready
     ? "Connect Wallet"
     : wrongChain
       ? "Switch Network"
       : status === "loading"
-        ? needsApproval
-          ? "Approving..."
-          : "Executing Leverage..."
-        : approvalLoading
-          ? "Checking approval..."
-          : needsApproval
-            ? `Approve ${activeSymbol}`
-            : "Execute Leverage";
+        ? "Executing..."
+        : "Execute Leverage";
 
   return (
     <main className="min-h-screen flex items-start justify-center pt-20 px-4">
@@ -645,8 +654,8 @@ export default function Home() {
         {/* Execute Button */}
         <button
           type="button"
-          disabled={needsApproval ? !canApprove : !canExecute}
-          onClick={needsApproval ? handleApprove : handleExecute}
+          disabled={!canExecute}
+          onClick={handleExecute}
           className="w-full py-5 rounded-xl bg-accent text-black text-lg font-semibold hover:bg-accent/90 disabled:bg-zinc-800 disabled:text-zinc-600 disabled:cursor-not-allowed transition-colors"
         >
           {buttonLabel}

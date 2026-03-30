@@ -41,6 +41,72 @@ Positions with HF <= 1.0 are liquidatable.
 - The Hyperithm aHYPER vault requires a **minimum deposit of 100 USDC** (or equivalent aHYPER). Transactions below this threshold will revert on-chain.
 - The bundle response includes an approval transaction that the EOA must execute to call `setAuthorization` on the Morpho contract, granting the `ensowallet-v2` contract permission to act on behalf of the user. This is a one-time operation per wallet. See [example tx](https://monadscan.com/tx/0x376e31d72ee4f9be33f9f0514ca029370422930dceba27f43610460c7c5f20ba).
 
+## Transaction Flow
+
+On "Execute Leverage", the app checks which transactions are needed and batches them via EIP-5792 (`wallet_sendCalls`). Wallets without 5792 support (e.g. Rabby) receive sequential `eth_sendTransaction` calls as fallback.
+
+```
+User clicks "Execute Leverage"
+            |
+            v
+   Build bundle via Enso API
+   (returns: tx, approvals[])
+            |
+            v
++--[ Check Morpho setAuthorization ]--+
+|   isAuthorized(user, ensowallet)?   |
+|                                     |
+|   YES --> skip          NO --> add  |
++-------------------------------------+
+            |
+            v
++--[ Check ERC-20 token allowance ]---+
+|   allowance(user, spender)          |
+|   >= amountIn?                      |
+|                                     |
+|   YES --> skip          NO --> add  |
++-------------------------------------+
+            |
+            v
+   Always add main leverage tx
+            |
+            v
++--[ Batch via EIP-5792 ]------------+
+|                                     |
+|   5792 supported?                   |
+|   YES --> single batch prompt       |
+|   NO  --> sequential fallback       |
++-------------------------------------+
+```
+
+### UX Cases
+
+```
+Case 1: First-time user (3 txs)
+  [setAuthorization] -> [approve USDC] -> [leverage tx]
+
+Case 2: Authorized, new token amount (2 txs)
+  [approve USDC] -> [leverage tx]
+
+Case 3: Authorized + sufficient allowance (1 tx)
+  [leverage tx]
+
+Case 4: Returning user, same token, higher amount (2 txs)
+  [approve USDC] -> [leverage tx]
+
+Case 5: aHYPER mode, first time (3 txs)
+  [setAuthorization] -> [approve aHYPER] -> [leverage tx]
+
+Case 5b: aHYPER mode, authorized + sufficient allowance (1 tx)
+  [leverage tx]
+
+Case 6: Insufficient balance
+  Button greyed out, "Insufficient {token} balance" shown
+
+Case 7: Health factor <= 1
+  Button greyed out
+```
+
 ## Enso APIs Used
 
 | Endpoint | Purpose |
