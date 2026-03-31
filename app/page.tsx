@@ -429,7 +429,10 @@ export default function Home() {
             </button>
           ) : (
             <button
-              onClick={() => connect({ connector: connectors[0] })}
+              onClick={() => {
+                const injectedConnector = connectors.find((c) => c.type === "injected") ?? connectors[0];
+                if (injectedConnector) connect({ connector: injectedConnector });
+              }}
               className="text-sm px-3 py-1.5 rounded-lg bg-accent text-black font-medium hover:bg-accent/90 transition-colors"
             >
               Connect
