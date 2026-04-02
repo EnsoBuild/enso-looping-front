@@ -10,20 +10,27 @@ import {
   useSwitchChain,
   usePublicClient,
 } from "wagmi";
-import { parseUnits, formatUnits } from "viem";
-import { monad } from "@/lib/wagmi";
+import { parseEther, formatEther, parseUnits, formatUnits } from "viem";
+import { mainnet } from "@/lib/wagmi";
 import {
-  AHYPER,
+  ETH,
+  WETH,
   USDC,
   CHAIN_ID,
   ENSO_API,
   REFERRAL_CODE,
-  TOKEN_DECIMALS,
+  WETH_DECIMALS,
+  USDC_DECIMALS,
   LLTV,
   LEVERAGE_OPTIONS,
   buildFlashloanBundle,
-  buildUsdcFlashloanBundle,
+  buildWethFlashloanBundle,
 } from "@/lib/constants";
+
+const INPUT_TOKENS = [
+  { address: ETH, symbol: "ETH", decimals: 18 },
+  { address: WETH, symbol: "WETH", decimals: 18 },
+] as const;
 
 type ApprovalTx = { to: string; from: string; data: string };
 
@@ -32,15 +39,6 @@ type BundleResponse = {
   gas: string;
   approvals?: ApprovalTx[];
 };
-
-type TokenMeta = {
-  address: string;
-  symbol: string;
-  name: string;
-  logoURI: string | null;
-};
-
-const TOKEN_ADDRESSES = [AHYPER, USDC] as const;
 
 export default function Home() {
   const { address, isConnected, chainId } = useAccount();
@@ -56,7 +54,7 @@ export default function Home() {
   });
 
   const [mounted, setMounted] = useState(false);
-  const [inputToken, setInputToken] = useState<string>(AHYPER);
+  const [inputToken, setInputToken] = useState<string>(ETH);
   const [amount, setAmount] = useState("");
   const [leverage, setLeverage] = useState(2);
   const [status, setStatus] = useState<
@@ -64,15 +62,14 @@ export default function Home() {
   >("idle");
   const [statusMsg, setStatusMsg] = useState("");
   const [txHash, setTxHash] = useState("");
-  const [aHyperPrice, setAHyperPrice] = useState<number | null>(null);
-  const [tokenMetas, setTokenMetas] = useState<Record<string, TokenMeta>>({});
-  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [ethPrice, setEthPrice] = useState<number | null>(null);
   const [balances, setBalances] = useState<Record<string, bigint>>({});
+  const [dropdownOpen, setDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => setMounted(true), []);
 
-  // Extract tx hash from batch status (last receipt = main leverage tx)
+  // Extract tx hash from batch status
   useEffect(() => {
     const receipts = callsStatus.data?.receipts;
     if (receipts?.length) {
@@ -83,16 +80,22 @@ export default function Home() {
     }
   }, [callsStatus.data]);
 
-  const isUsdcMode = inputToken === USDC;
-  const activeTokenMeta = tokenMetas[inputToken];
-  const activeSymbol =
-    activeTokenMeta?.symbol ?? (isUsdcMode ? "USDC" : "aHYPER");
-
-  // Treat wallet as disconnected until after hydration to avoid server/client mismatch
   const ready = mounted && isConnected;
   const wrongChain = ready && chainId !== CHAIN_ID;
-
+  const isWethMode = inputToken === WETH;
+  const activeSymbol = isWethMode ? "WETH" : "ETH";
   const activeBalanceRaw = balances[inputToken] ?? 0n;
+
+  // Close dropdown on outside click
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, []);
 
   // Fetch balances from Enso API
   const fetchBalances = useCallback(async () => {
@@ -110,10 +113,10 @@ export default function Home() {
       const result: Record<string, bigint> = {};
       for (const item of data) {
         if (!item.token) continue;
-        const match = TOKEN_ADDRESSES.find(
-          (a) => a.toLowerCase() === item.token.toLowerCase(),
+        const match = INPUT_TOKENS.find(
+          (t) => t.address.toLowerCase() === item.token.toLowerCase(),
         );
-        if (match) result[match] = BigInt(item.amount ?? "0");
+        if (match) result[match.address] = BigInt(item.amount ?? "0");
       }
       setBalances(result);
     } catch {}
@@ -123,62 +126,12 @@ export default function Home() {
     if (ready) fetchBalances();
   }, [ready, fetchBalances]);
 
-  // Close dropdown on outside click
-  useEffect(() => {
-    const handler = (e: MouseEvent) => {
-      if (
-        dropdownRef.current &&
-        !dropdownRef.current.contains(e.target as Node)
-      ) {
-        setDropdownOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, []);
-
-  // Fetch token metadata
+  // Fetch ETH price
   useEffect(() => {
     const apiKey =
       process.env.NEXT_PUBLIC_ENSO_API_KEY ||
       "1e02632d-6feb-4a75-a157-documentation";
-    TOKEN_ADDRESSES.forEach((addr) => {
-      fetch(
-        `${ENSO_API}/api/v1/tokens?address=${addr}&chainId=${CHAIN_ID}&includeMetadata=true&includeUnderlying=true`,
-        { headers: { Authorization: `Bearer ${apiKey}` } },
-      )
-        .then((r) => r.json())
-        .then((data) => {
-          const tokens = data?.data ?? (Array.isArray(data) ? data : [data]);
-          const token = tokens[0];
-          if (token?.symbol) {
-            const logo =
-              (Array.isArray(token.logosUri) && token.logosUri.length > 0
-                ? token.logosUri[0]
-                : null) ??
-              token.logoURI ??
-              null;
-            setTokenMetas((prev) => ({
-              ...prev,
-              [addr]: {
-                address: addr,
-                symbol: token.symbol,
-                name: token.name ?? token.symbol,
-                logoURI: logo,
-              },
-            }));
-          }
-        })
-        .catch(() => {});
-    });
-  }, []);
-
-  // Fetch aHYPER price
-  useEffect(() => {
-    const apiKey =
-      process.env.NEXT_PUBLIC_ENSO_API_KEY ||
-      "1e02632d-6feb-4a75-a157-documentation";
-    fetch(`${ENSO_API}/api/v1/prices/${CHAIN_ID}/${AHYPER}`, {
+    fetch(`${ENSO_API}/api/v1/prices/${CHAIN_ID}/${WETH}`, {
       headers: { Authorization: `Bearer ${apiKey}` },
     })
       .then((r) => r.json())
@@ -187,30 +140,40 @@ export default function Home() {
           typeof data === "number"
             ? data
             : (data?.price ??
-              data?.[AHYPER.toLowerCase()] ??
-              data?.[AHYPER] ??
+              data?.[WETH.toLowerCase()] ??
+              data?.[WETH] ??
               null);
-        if (typeof price === "number") setAHyperPrice(price);
+        if (typeof price === "number") setEthPrice(price);
       })
       .catch(() => {});
   }, []);
 
+  // Compute flashloan amount in USDC based on ETH price
   const { amountInRaw, flashloanAmountRaw, healthFactor } = useMemo(() => {
-    if (!amount || isNaN(Number(amount)) || Number(amount) <= 0) {
+    if (
+      !amount ||
+      isNaN(Number(amount)) ||
+      Number(amount) <= 0 ||
+      ethPrice == null
+    ) {
       return { amountInRaw: 0n, flashloanAmountRaw: 0n, healthFactor: 0 };
     }
-    const amountIn = parseUnits(amount, TOKEN_DECIMALS);
-    const flashloan =
-      (amountIn * BigInt(Math.round((leverage - 1) * 1000))) / 1000n;
-    const totalCollateral = Number(amountIn + flashloan);
+    const amountIn = parseEther(amount);
+    // flashloanAmount in USDC = (leverage - 1) * amountIn_ETH * ethPrice
+    const ethValueUsd = Number(amount) * ethPrice;
+    const flashloanUsd = ethValueUsd * (leverage - 1);
+    const flashloan = parseUnits(flashloanUsd.toFixed(USDC_DECIMALS), USDC_DECIMALS);
+    // Health factor: collateral_value / debt = (leverage * ethValueUsd * LLTV) / flashloanUsd
     const hf =
-      flashloan > 0n ? (totalCollateral * LLTV) / Number(flashloan) : Infinity;
+      flashloanUsd > 0
+        ? (leverage * ethValueUsd * LLTV) / flashloanUsd
+        : Infinity;
     return {
       amountInRaw: amountIn,
       flashloanAmountRaw: flashloan,
       healthFactor: hf,
     };
-  }, [amount, leverage]);
+  }, [amount, leverage, ethPrice]);
 
   const hasAmount = amount && Number(amount) > 0;
   const insufficientBalance = hasAmount && amountInRaw > activeBalanceRaw;
@@ -224,10 +187,12 @@ export default function Home() {
       process.env.NEXT_PUBLIC_ENSO_API_KEY ||
       "1e02632d-6feb-4a75-a157-documentation";
     try {
-      // 1. Build the bundle
-      const bundle = isUsdcMode
-        ? buildUsdcFlashloanBundle(address, amountInRaw, flashloanAmountRaw)
-        : buildFlashloanBundle(address, amountInRaw, flashloanAmountRaw);
+      const bundle = isWethMode
+        ? buildWethFlashloanBundle(address, amountInRaw, flashloanAmountRaw)
+        : buildFlashloanBundle(address,
+        amountInRaw,
+        flashloanAmountRaw,
+      );
 
       const params = new URLSearchParams({
         chainId: CHAIN_ID.toString(),
@@ -253,62 +218,19 @@ export default function Home() {
 
       const data: BundleResponse = await res.json();
 
-      // 2. Check token approval
+      // Collect all calls: setAuthorization(s) + token approval (WETH only) + main tx
       setStatusMsg("Checking approvals...");
-      const tokenToApprove = isUsdcMode ? USDC : AHYPER;
-      const approveParams = new URLSearchParams({
-        chainId: CHAIN_ID.toString(),
-        fromAddress: address,
-        routingStrategy: "ensowallet-v2",
-        tokenAddress: tokenToApprove,
-        amount: amountInRaw.toString(),
-      });
+      const calls: {
+        to: `0x${string}`;
+        data: `0x${string}`;
+        value: bigint;
+      }[] = [];
 
-      let tokenApprovalTx: { to: string; data: string } | null = null;
-      try {
-        const approveRes = await fetch(
-          `${ENSO_API}/api/v1/wallet/approve?${approveParams}`,
-          { headers: { Authorization: `Bearer ${apiKey}` } },
-        );
-        const approveData = await approveRes.json();
-        if (approveData?.tx?.data && approveData?.spender && publicClient) {
-          // Check on-chain allowance
-          try {
-            const allowance = await publicClient.readContract({
-              address: tokenToApprove as `0x${string}`,
-              abi: [
-                {
-                  name: "allowance",
-                  type: "function",
-                  stateMutability: "view",
-                  inputs: [
-                    { name: "owner", type: "address" },
-                    { name: "spender", type: "address" },
-                  ],
-                  outputs: [{ type: "uint256" }],
-                },
-              ],
-              functionName: "allowance",
-              args: [address, approveData.spender as `0x${string}`],
-            });
-            if ((allowance as bigint) < amountInRaw) {
-              tokenApprovalTx = approveData.tx;
-            }
-          } catch {
-            // RPC failed — include approval to be safe
-            tokenApprovalTx = approveData.tx;
-          }
-        }
-      } catch {}
-
-      // 3. Collect all calls: setAuthorization(s) + token approval + main tx
-      const calls: { to: `0x${string}`; data: `0x${string}`; value: bigint }[] = [];
-
-      // setAuthorization calls from bundle response — skip if already authorized
+      // setAuthorization calls from bundle response
       if (data.approvals?.length && publicClient) {
         for (const approval of data.approvals) {
-          // Decode authorized address from setAuthorization(address,bool) calldata
-          const authorizedAddr = ("0x" + approval.data.slice(34, 74)) as `0x${string}`;
+          const authorizedAddr = ("0x" +
+            approval.data.slice(34, 74)) as `0x${string}`;
           let alreadyAuthorized = false;
           try {
             alreadyAuthorized = (await publicClient.readContract({
@@ -339,23 +261,65 @@ export default function Home() {
         }
       }
 
-      // Token approval (ERC-20 allowance)
-      if (tokenApprovalTx) {
-        calls.push({
-          to: tokenApprovalTx.to as `0x${string}`,
-          data: tokenApprovalTx.data as `0x${string}`,
-          value: 0n,
-        });
+      // WETH approval (only needed in WETH mode)
+      if (isWethMode) {
+        try {
+          const approveParams = new URLSearchParams({
+            chainId: CHAIN_ID.toString(),
+            fromAddress: address,
+            routingStrategy: "ensowallet-v2",
+            tokenAddress: WETH,
+            amount: amountInRaw.toString(),
+          });
+          const approveRes = await fetch(
+            `${ENSO_API}/api/v1/wallet/approve?${approveParams}`,
+            { headers: { Authorization: `Bearer ${apiKey}` } },
+          );
+          const approveData = await approveRes.json();
+          if (approveData?.tx?.data && approveData?.spender && publicClient) {
+            try {
+              const allowance = await publicClient.readContract({
+                address: WETH as `0x${string}`,
+                abi: [
+                  {
+                    name: "allowance",
+                    type: "function",
+                    stateMutability: "view",
+                    inputs: [
+                      { name: "owner", type: "address" },
+                      { name: "spender", type: "address" },
+                    ],
+                    outputs: [{ type: "uint256" }],
+                  },
+                ],
+                functionName: "allowance",
+                args: [address, approveData.spender as `0x${string}`],
+              });
+              if ((allowance as bigint) < amountInRaw) {
+                calls.push({
+                  to: approveData.tx.to as `0x${string}`,
+                  data: approveData.tx.data as `0x${string}`,
+                  value: 0n,
+                });
+              }
+            } catch {
+              calls.push({
+                to: approveData.tx.to as `0x${string}`,
+                data: approveData.tx.data as `0x${string}`,
+                value: 0n,
+              });
+            }
+          }
+        } catch {}
       }
 
-      // Main leverage tx
+      // Main leverage tx (value includes ETH to wrap in ETH mode)
       calls.push({
         to: data.tx.to as `0x${string}`,
         data: data.tx.data as `0x${string}`,
         value: BigInt(data.tx.value || "0"),
       });
 
-      // 4. Send all calls via EIP-5792 (with fallback for wallets that don't support it)
       const totalTxs = calls.length;
       setStatusMsg(
         totalTxs > 1
@@ -383,19 +347,17 @@ export default function Home() {
     }
   };
 
-  const formattedBalance = formatUnits(activeBalanceRaw, TOKEN_DECIMALS);
+  const formattedBalance = formatEther(activeBalanceRaw);
 
   const setPercentage = (pct: number) => {
     if (activeBalanceRaw === 0n) return;
     const val = (activeBalanceRaw * BigInt(pct)) / 100n;
-    setAmount(formatUnits(val, TOKEN_DECIMALS));
+    setAmount(formatEther(val));
   };
 
   const usdValue =
-    aHyperPrice != null && amount && Number(amount) > 0
-      ? isUsdcMode
-        ? Number(amount)
-        : Number(amount) * aHyperPrice
+    ethPrice != null && amount && Number(amount) > 0
+      ? Number(amount) * ethPrice
       : null;
 
   const canExecute =
@@ -404,7 +366,8 @@ export default function Home() {
     hasAmount &&
     status !== "loading" &&
     healthFactor > 1 &&
-    !insufficientBalance;
+    !insufficientBalance &&
+    ethPrice != null;
 
   const buttonLabel = !ready
     ? "Connect Wallet"
@@ -419,7 +382,7 @@ export default function Home() {
       <div className="bg-card rounded-2xl p-6 w-full max-w-[420px] flex flex-col gap-5">
         {/* Header */}
         <div className="flex items-center justify-between">
-          <h1 className="text-xl font-semibold">aHYPER Leverage</h1>
+          <h1 className="text-xl font-semibold">ETH Leverage</h1>
           {ready ? (
             <button
               onClick={() => disconnect()}
@@ -430,8 +393,11 @@ export default function Home() {
           ) : (
             <button
               onClick={() => {
-                const injectedConnector = connectors.find((c) => c.type === "injected") ?? connectors[0];
-                if (injectedConnector) connect({ connector: injectedConnector });
+                const injectedConnector =
+                  connectors.find((c) => c.type === "injected") ??
+                  connectors[0];
+                if (injectedConnector)
+                  connect({ connector: injectedConnector });
               }}
               className="text-sm px-3 py-1.5 rounded-lg bg-accent text-black font-medium hover:bg-accent/90 transition-colors"
             >
@@ -445,7 +411,7 @@ export default function Home() {
             onClick={() => switchChain({ chainId: CHAIN_ID })}
             className="w-full py-2 rounded-lg bg-yellow-600/20 text-yellow-400 text-sm font-medium hover:bg-yellow-600/30 transition-colors"
           >
-            Switch to Monad
+            Switch to Ethereum
           </button>
         )}
 
@@ -455,7 +421,7 @@ export default function Home() {
             <span className="text-zinc-500 text-xs">
               Available:{" "}
               <span className="text-zinc-300 font-medium">
-                {Number(formattedBalance).toFixed(2)} {activeSymbol}
+                {Number(formattedBalance).toFixed(4)} {activeSymbol}
               </span>
             </span>
             <div className="flex gap-1 items-center">
@@ -492,13 +458,6 @@ export default function Home() {
                 onClick={() => setDropdownOpen((o) => !o)}
                 className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-border hover:bg-zinc-700 transition-colors whitespace-nowrap"
               >
-                {activeTokenMeta?.logoURI && (
-                  <img
-                    src={activeTokenMeta.logoURI}
-                    alt={activeSymbol}
-                    className="w-5 h-5 rounded-full shrink-0"
-                  />
-                )}
                 <span className="text-sm font-medium">{activeSymbol}</span>
                 <svg
                   className={`w-3.5 h-3.5 text-zinc-400 transition-transform shrink-0 ${dropdownOpen ? "rotate-180" : ""}`}
@@ -507,52 +466,29 @@ export default function Home() {
                   stroke="currentColor"
                   strokeWidth={2}
                 >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    d="M19 9l-7 7-7-7"
-                  />
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
                 </svg>
               </button>
               {dropdownOpen && (
-                <div className="absolute right-0 top-full mt-1 w-44 bg-card border border-border rounded-xl shadow-lg z-10 overflow-hidden">
-                  {TOKEN_ADDRESSES.map((addr) => {
-                    const meta = tokenMetas[addr];
-                    const symbol =
-                      meta?.symbol ?? (addr === USDC ? "USDC" : "aHYPER");
-                    const isActive = inputToken === addr;
+                <div className="absolute right-0 top-full mt-1 w-36 bg-card border border-border rounded-xl shadow-lg z-10 overflow-hidden">
+                  {INPUT_TOKENS.map((token) => {
+                    const isActive = inputToken === token.address;
                     return (
                       <button
-                        key={addr}
+                        key={token.address}
                         type="button"
                         onClick={() => {
-                          setInputToken(addr);
+                          setInputToken(token.address);
                           setAmount("");
                           setDropdownOpen(false);
                         }}
-                        className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-sm transition-colors ${
+                        className={`w-full px-3 py-2.5 text-sm text-left transition-colors ${
                           isActive
                             ? "bg-accent/10 text-accent"
                             : "text-zinc-300 hover:bg-border"
                         }`}
                       >
-                        {meta?.logoURI ? (
-                          <img
-                            src={meta.logoURI}
-                            alt={symbol}
-                            className="w-5 h-5 rounded-full"
-                          />
-                        ) : (
-                          <div className="w-5 h-5 rounded-full bg-zinc-700" />
-                        )}
-                        <div className="text-left">
-                          <div className="font-medium">{symbol}</div>
-                          {meta?.name && meta.name !== symbol && (
-                            <div className="text-[10px] text-zinc-500">
-                              {meta.name}
-                            </div>
-                          )}
-                        </div>
+                        <span className="font-medium">{token.symbol}</span>
                       </button>
                     );
                   })}
@@ -589,23 +525,21 @@ export default function Home() {
         </div>
 
         {/* Summary */}
-        {amount && Number(amount) > 0 && (
+        {hasAmount && ethPrice != null && (
           <div className="border-t border-border pt-3 space-y-2 text-sm">
             <div className="flex justify-between">
               <span className="text-zinc-500">Your deposit</span>
-              <span>
-                {amount} {activeSymbol}
-              </span>
+              <span>{amount} {activeSymbol}</span>
             </div>
             <div className="flex justify-between">
               <span className="text-zinc-500">Flashloan</span>
               <span>
-                {formatUnits(flashloanAmountRaw, TOKEN_DECIMALS)} USDC
+                {formatUnits(flashloanAmountRaw, USDC_DECIMALS)} USDC
               </span>
             </div>
             <div className="flex justify-between">
               <span className="text-zinc-500">Total position</span>
-              <span>~{(Number(amount) * leverage).toFixed(2)} aHYPER</span>
+              <span>~{(Number(amount) * leverage).toFixed(4)} WETH</span>
             </div>
             <div className="flex justify-between">
               <span className="text-zinc-500">Health factor</span>
@@ -643,12 +577,12 @@ export default function Home() {
             {statusMsg}
             {txHash && (
               <a
-                href={`${monad.blockExplorers.default.url}/tx/${txHash}`}
+                href={`${mainnet.blockExplorers.default.url}/tx/${txHash}`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="block mt-1 underline text-xs"
               >
-                View on explorer
+                View on Etherscan
               </a>
             )}
           </div>
