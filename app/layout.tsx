@@ -3,8 +3,8 @@ import { Providers } from './providers';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'Enso Flashloan Leverage',
-  description: 'aHYPER leverage looping via Enso',
+  title: 'ETH Leverage on Morpho',
+  description: 'ETH/WETH leverage looping on Morpho WETH/USDC via Enso',
 };
 
 export default function RootLayout({
